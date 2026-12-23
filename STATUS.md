@@ -96,6 +96,41 @@ many machines through Alloy's native `remotecfg`.
 Apache-2.0 chosen for compatibility with the imported `grafana/alloy` syntax
 package and the `grafana/alloy-remote-config` proto.
 
+## Decisions (v1 implementation grill, 2026-12)
+
+### Scope & workflow
+- **v1 is 100% CLI.** The embedded web portal moves strictly to v1.5 (`forge server`), keeping `internal/engine` UI-agnostic so both CLI and portal share the same core.
+- **Staged workflow (Terraform-style):** CRUD commands write desired state to SQLite; `forge diff`, `forge validate`, and `forge apply` preview, validate, and apply changes to Alloy.
+
+### Disk layout, adoption, and drift
+- **Single config file on disk:** default `/etc/alloy/config.alloy` (auto-detected from `/etc/default/alloy` or `/etc/sysconfig/alloy` when present), combining verbatim opaque blocks and a clearly marked Forge-managed section (`// --- forge:managed:begin ---` ... `// --- forge:managed:end ---`).
+- **Conservative explicit adoption (`forge adopt`):** adopts clean Destinations (preserving their original `river_label` so opaque blocks referencing them continue to work) and clean isolated pipelines of the 4 v1 catalog types. Any block with unknown cross-references, unsupported attributes/expressions, or inline secrets remains verbatim opaque. Always previews before confirming adoption.
+- **Drift protection:** SHA-256 is checked on every read. `forge apply` refuses to proceed on drift or an unadopted existing config file unless the user runs `forge adopt` or explicitly passes `--force`.
+
+### v1 catalog & escape hatch
+1. `host-metrics`: `prometheus.exporter.unix` + `prometheus.scrape` -> Prometheus Destination.
+2. `metrics-scrape`: generic HTTP `/metrics` scrape (`prometheus.scrape` with static targets, path, interval, scheme, optional auth secret file, extra labels) -> Prometheus Destination.
+3. `logs`: file/glob (`local.file_match` + `loki.source.file`) and systemd journal (`loki.source.journal`) -> Loki Destination.
+4. `otlp-receiver`: `otelcol.receiver.otlp` (gRPC/HTTP) -> `otelcol.processor.batch` -> OTLP Destination (gRPC `otelcol.exporter.otlp` or HTTP `otelcol.exporter.otlphttp`), with optional bridged routing for metrics (`otelcol.exporter.prometheus` -> Prometheus Destination) and logs (`otelcol.exporter.loki` -> Loki Destination).
+- **Escape hatch:** `forge raw add|list|show|remove` manages raw River blocks inside the managed section.
+
+### Local secrets (v1)
+- Written directly to `/etc/alloy/secrets/<name>.secret` (`0600`, best-effort `alloy:alloy` ownership when running as root).
+- SQLite stores only the file path and SHA-256 digest metadata, never plaintext secret material.
+- CLI accepts `--secret-stdin`, `--secret-file`, or a hidden interactive TTY prompt; never literal `--password` or `--token` flags.
+- For OTLP basic auth, Alloy's `otelcol.auth.basic` uses `client_auth { username, password_file }`; for OTLP bearer auth, `local.file` (`is_secret = true`) feeds `otelcol.auth.bearer`.
+
+### Validation, apply, rollback, and Alloy lifecycle
+- **2-layer validation:** (1) Forge schema + `grafana/alloy/syntax` parse (always), and (2) `alloy validate <tmpfile>` whenever the `alloy` binary is available.
+- **Safe apply & reload:** backup original file to `/var/lib/forge/backups/`, atomic write (temp file + fsync + rename), hot-reload (`POST /-/reload` or `systemctl reload alloy`, falling back to `systemctl start`/`restart` if stopped), health-check (`systemctl is-active alloy` + `GET /-/ready`), and immediate auto-rollback to backup if reload or health fails.
+- **Immutable history & rollback:** every apply/rollback/adopt records an immutable revision in SQLite (structured `StateSnapshot` JSON, rendered River, SHA-256, backup path, status). `forge rollback` restores both SQLite desired state and disk config through the safe apply pipeline, without versioning or reverting secret files.
+- **Install/upgrade:** detects distro via `/etc/os-release` and supports `apt` (Debian/Ubuntu) and `dnf`/`yum` (RHEL/Rocky/AlmaLinux/Fedora) using official Grafana package repositories, with `--version` and `--dry-run`.
+
+### Tech stack
+- Go, `CGO_ENABLED=0` static binary (`linux/amd64` and `linux/arm64`).
+- `modernc.org/sqlite` (pure Go SQLite), `github.com/grafana/alloy/syntax`, `github.com/spf13/cobra` (`--json` on read/preview commands).
+- Default paths (`/var/lib/forge`, `/etc/alloy/config.alloy`, `/etc/alloy/secrets`) are overridable via flags and environment variables for rootless dev and testing.
+
 ## Roadmap
 - **v1:** local mode only. Detect / install / update Alloy, read existing config,
   CRUD integrations from the catalog, validate, and apply with preview + diff +
@@ -119,10 +154,11 @@ content as unmanaged, since it bypasses the server as source of truth. The
 server uses to tell machines apart. "Minimal" does not mean "empty".
 
 ## Access
-- Repo: local `/home/ubuntu/forge`, no git remote configured yet
-- Environment: dev on this VPS; no prod deployment
+- Repo: `https://github.com/dvargas1/forge` (`dvargas1/forge`)
+- Environment: local CLI development & tests; no prod deployment yet
 
 ## References
-- `/home/ubuntu/alloy-remotecfg-reference.md`
-- `/home/ubuntu/alloy-operations-reference.md`
-- `/home/ubuntu/alloy-config-management-reference.md`
+- [docs/v1-spec.md](docs/v1-spec.md)
+- Grafana Alloy official documentation (`https://grafana.com/docs/alloy/latest/`)
+- Legacy local notes (not committed): `/home/ubuntu/alloy-remotecfg-reference.md`,
+  `/home/ubuntu/alloy-operations-reference.md`, `/home/ubuntu/alloy-config-management-reference.md`
